@@ -45,6 +45,33 @@ def _resolve_relay(relay_setting: str, cdp_port: str) -> tuple[bool, str]:
     return True, setting if setting.isdigit() else default_port
 
 
+def _neutralize_crash_state(data_dir: Path) -> None:
+    """Record a clean shutdown so Brave skips its "quit unexpectedly" dialog
+    and the "Restore pages?" bubble on the next start.
+
+    An unclean shutdown (docker stop, SIGKILL, container teardown) leaves the
+    profile flagged as crashed until a clean shutdown is recorded, and Brave
+    then shows both dialogs. We record it here, before every launch.
+    """
+    try:
+        state = json.loads((data_dir / "Local State").read_text())
+    except (json.JSONDecodeError, OSError):
+        state = {}
+    state["exited_cleanly"] = True
+    (data_dir / "Local State").write_text(json.dumps(state))
+
+    prefs_path = data_dir / "Default" / "Preferences"
+    if not prefs_path.exists():
+        return
+    try:
+        prefs = json.loads(prefs_path.read_text())
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        prefs = {}
+    prefs["exited_cleanly"] = True
+    prefs["exit_type"] = "Normal"
+    prefs_path.write_text(json.dumps(prefs))
+
+
 def main():
     from botmask.config import get_browser_config, get_browser_args
 
@@ -72,6 +99,8 @@ def main():
     state["brave"].setdefault("p3a", {})["enabled"] = False
     state["brave"].setdefault("stats", {})["reporting_enabled"] = False
     local_state.write_text(json.dumps(state))
+
+    _neutralize_crash_state(data_dir)
 
     # All runtime settings come from botmask.toml (TOML > defaults).
     # Only DISPLAY/WAYLAND_DISPLAY stay env-driven (host-injected values).
