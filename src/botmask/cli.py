@@ -9,9 +9,11 @@ list_pages, viewport) use direct CDP access. AI targeting commands
 (a11y, a11y_click, os_click, input_calib) use the interaction-model modules.
 
 Tab model:
-    Default tab is ephemeral (Brave closes it when the command exits — tab
-    count stays flat). For multi-step flows: open a durable tab once with
-    new_page, target it with --tab <substr>, reclaim it with close_tab.
+    The default tab is the CLI session tab (title ``botmask-session``) inside
+    the persistent profile: it survives between invocations and keeps the
+    profile cookies and login state. The first invocation after a restart
+    creates it. Use ``--tab <substr>`` to target any other open tab, and
+    ``close_tab <substr>`` to release one.
 
 Usage:
     python -m botmask.cli [--tab URL_SUBSTR] COMMAND ...
@@ -58,17 +60,51 @@ from botmask.config import get_cdp_url
 from botmask.behavior import Behavior
 from botmask.input_os import calibrate, click_locator
 
-# Default tab model (verified live against Brave + Patchright):
-#   - ``browser.new_page()`` pages belong to the Playwright connection and
-#     Brave CLOSES them when it detaches — which happens at every CLI exit.
-#     So the default tab is ephemeral by design: zero tab growth across
-#     invocations, at the cost of not surviving between commands.
-#   - ``Target.createTarget`` targets are browser-level and DO survive, but
-#     they never appear in ``browser.contexts[].pages``, so Playwright cannot
-#     operate on them. They are therefore only used by ``new_page`` (create
-#     + navigate via CDP) and reclaimed with ``close_tab``.
-# Multi-step CLI workflows: ``new_page <url>`` once, then ``--tab <substr>``
-# on every later command, ``close_tab <substr>`` when done.
+# Session tab model (verified live against Brave + Patchright):
+#   - ``Target.createTarget`` builds a browser-level target with no Playwright
+#     attachment. Brave KEEPS those tabs after the CLI exits, and they live in
+#     the persistent profile's browser context, so they carry its cookies.
+#   - A tab created that way is not always visible in
+#     ``browser.contexts[].pages`` during the connection that created it, so
+#     the CLI creates it and then reconnects: the new connection discovers it
+#     and can operate on it normally.
+#   - ``browser.new_page()`` pages belong to the Playwright connection, hold
+#     their own EMPTY context (0 cookies) and Brave closes them on detach. They
+#     are therefore only a fallback when no profile-backed page is reachable.
+# The CLI reuses one marked session tab, so the profile's tab count stays
+# bounded instead of growing one tab per invocation.
+SESSION_TITLE = "botmask-session"
+
+
+def _page_title(page) -> str:
+    """Best-effort page title; a tab torn down mid-command must not raise."""
+    try:
+        return page.title()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _mark_session_page(page) -> None:
+    """Tag a tab as the CLI session tab so later invocations reuse it."""
+    try:
+        page.evaluate(f"document.title = '{SESSION_TITLE}'")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _close_orphan_blank_tabs(browser) -> None:
+    """Close unmarked ``about:blank`` tabs left behind by earlier runs.
+
+    Keeps the reusable-session model from accumulating one empty tab per
+    aborted session, which is what holds the profile's tab count bounded.
+    """
+    for ctx in browser.contexts:
+        for page in list(ctx.pages):
+            if page.url == "about:blank" and _page_title(page) != SESSION_TITLE:
+                try:
+                    page.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _cdp_create_target(browser, url: str = "about:blank") -> str:
@@ -83,35 +119,79 @@ def _cdp_create_target(browser, url: str = "about:blank") -> str:
 def _get_page(tab_filter: str | None = None) -> tuple:
     """Connect to CDP and return (playwright, browser, page).
 
-    When ``tab_filter`` is given, pick the first open tab whose URL contains
-    it (case-insensitive). Without it, reuse a tab titled ``botmask-session``
-    if one exists, otherwise create one and mark it as the session tab so the
-    next invocation reuses it. This keeps the container's tab count bounded
-    instead of growing one tab per CLI call.
+    Tab selection, in order:
+
+    1. ``tab_filter``: first open tab whose URL contains it (case-insensitive).
+    2. The CLI session tab (title ``botmask-session``) in the persistent
+       profile context — reused across invocations, so cookies, login state
+       and scroll position survive between commands.
+    3. No session tab yet: orphan ``about:blank`` tabs are closed, a durable
+       browser-level target is created for the session, and the connection is
+       reopened so the new tab is discoverable and operable immediately.
+
+    Only when no profile-backed page is reachable at all (a CDP endpoint
+    without a persistent user-data-dir) does it fall back to an ephemeral
+    ``browser.new_page()`` tab.
     """
     cdp_url = get_cdp_url()
     pw = sync_playwright().start()
     browser = pw.chromium.connect_over_cdp(cdp_url)
-
-    page = None
     all_pages = [p for ctx in browser.contexts for p in ctx.pages]
 
     if tab_filter:
         needle = tab_filter.lower()
         for p in all_pages:
             if needle in p.url.lower():
-                page = p
-                break
-        if not page:
-            available = [p.url for p in all_pages]
-            raise ValueError(
-                f"No tab matching '{tab_filter}'. Open tabs: {available}"
-            )
-    else:
-        # Ephemeral default tab: closed by Brave when this process exits,
-        # which keeps the container's tab count flat across invocations.
-        page = browser.new_page()
+                return pw, browser, p
+        available = [p.url for p in all_pages]
+        raise ValueError(
+            f"No tab matching '{tab_filter}'. Open tabs: {available}"
+        )
 
+    session_tabs = [p for p in all_pages if _page_title(p) == SESSION_TITLE]
+    if session_tabs:
+        # Exactly one session tab: more than one means a lost marker earlier.
+        for extra in session_tabs[1:]:
+            try:
+                extra.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _close_orphan_blank_tabs(browser)
+        return pw, browser, session_tabs[0]
+
+    _close_orphan_blank_tabs(browser)
+
+    if not any(p.url != "about:blank" for p in all_pages):
+        # Nothing profile-backed to attach to; the endpoint has no persistent
+        # user-data-dir, so reuse the old ephemeral behaviour instead of
+        # inventing a session the profile cannot honour.
+        return pw, browser, browser.new_page()
+
+    # Create the durable session tab, then reconnect: the tab only becomes
+    # discoverable through a fresh connection.
+    conn = browser.new_browser_cdp_session()
+    try:
+        conn.send("Target.createTarget", {"url": "about:blank"})
+    finally:
+        conn.detach()
+    pw.stop()
+
+    pw = sync_playwright().start()
+    browser = pw.chromium.connect_over_cdp(cdp_url)
+    candidates = [p for ctx in browser.contexts for p in ctx.pages
+                  if p.url == "about:blank"]
+    if not candidates:
+        pw.stop()
+        raise ValueError(
+            "session tab was created but not discoverable after reconnecting"
+        )
+    page = candidates[0]
+    _mark_session_page(page)
+    for extra in candidates[1:]:
+        try:
+            extra.close()
+        except Exception:  # noqa: BLE001
+            pass
     return pw, browser, page
 
 
@@ -271,6 +351,9 @@ def cmd_navigate(page: Page, args) -> dict:
     """Navigate to URL with natural sequence."""
     hb = Behavior(page)
     hb.navigate(url=args.url, warm_up=args.warm_up)
+    # A navigated document starts with its own title, so the session marker
+    # has to be reapplied or the tab stops being reusable afterwards.
+    _mark_session_page(page)
     return {
         "status": "ok",
         "action": "navigate",
